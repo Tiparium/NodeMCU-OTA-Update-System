@@ -1,0 +1,19 @@
+{
+  "nodes": [
+    {
+      "name": "DEMO",
+      "chip_id": "123456",
+      "project": "Example Project",
+      "role": "unassigned",
+      "display_enabled": false,
+      "generation": 1,
+      "last_flash_sequence": 1,
+      "assignments": [
+        {
+          "generation": 1,
+          "chip_id": "123456"
+        }
+      ]
+    }
+  ]
+}

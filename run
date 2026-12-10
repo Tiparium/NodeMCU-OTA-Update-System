@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+"""Single user-facing command entry point for the implementation project."""
+
+from __future__ import annotations
+
+from ota.run import HostServices, OtaCommands, configured as ota_configured, node_ota_hostname
+from ota.tools.ota_display import DEFAULT_COLOR_HEX
+
+import argparse
+import colorsys
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import shutil
+import subprocess
+import sys
+import time
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+PLATFORMIO_ENV = "nodemcuv2"
+MONITOR_BAUD = 115200
+SERIAL_LOGGER = PROJECT_ROOT / "signal-display" / "tools" / "serial_logger.py"
+WIFI_SWITCH_TEST = PROJECT_ROOT / "ota" / "tools" / "wifi_switch_test.py"
+WIFI_HELPER_CLIENT = PROJECT_ROOT / "ota" / "tools" / "macos" / "wifi" / "client.py"
+NODE_REGISTRY_FILE = PROJECT_ROOT / ".local" / "nodes.json"
+NODE_REGISTRY_TEMPLATE = PROJECT_ROOT / "ota" / "config" / "nodes.json"
+GENERATED_NODE_PROFILES = PROJECT_ROOT / "signal-display" / "firmware" / "include" / "NodeProfiles.generated.h"
+DEFAULT_PROJECT_COLOR = DEFAULT_COLOR_HEX
+
+TESTS = {
+    "ota-node": {
+        "description": "Record a node's election, Wi-Fi connection, and staging check-ins.",
+        "minutes": 0.5,
+        "example": "./run test ota-node --name C",
+        "setup": ("Install the current election probe, power the fleet, and connect the named "
+                  "node with a data cable. Prefer a node shown as joining."),
+    },
+    "calibrate": {
+        "description": "Record A's UDP beacon gaps, connected-AP RSSI, and markers from one display node.",
+        "minutes": 0.0,
+        "example": "./run calibrate --name C",
+        "setup": (
+            "Power A, B, and C with v0.7 firmware. Connect the named display node "
+            "with a data cable. Short-tap A's FLASH button to mark events. "
+            "Press Ctrl+C to finish; repeat for the other display node."
+        ),
+    },
+    "startup": {
+        "description": "Validate one NodeMCU's identity, startup, radio initialization, and health output.",
+        "minutes": 1.0,
+        "example": "./run test startup --name A --minutes 2",
+        "setup": (
+            "Connect exactly one NodeMCU with a data cable; leave the other project "
+            "nodes powered off. Flash separately with './run flash' before testing."
+        ),
+    },
+    "peer-comms": {
+        "description": "Validate beacon transmission, filtered RSSI reception, and stability with all registered nodes.",
+        "minutes": 15.0,
+        "example": "./run test peer-comms --name B --minutes 5",
+        "setup": (
+            "Power all registered NodeMCUs and connect the named monitored node "
+            "with a data cable. Use the 15-minute default for an endurance run and "
+            "--minutes for shorter perspective checks. This test does not flash any board."
+        ),
+    },
+}
+
+
+def platformio_executable() -> str:
+    on_path = shutil.which("pio") or shutil.which("platformio")
+    if on_path:
+        return on_path
+
+    for name in ("pio", "platformio"):
+        candidate = Path.home() / ".platformio" / "penv" / "bin" / name
+        if candidate.exists():
+            return str(candidate)
+
+    raise SystemExit(
+        "PlatformIO Core was not found. Install/open PlatformIO, then run './run check'."
+    )
+
+
+def platformio_python_executable() -> str:
+    candidate = Path.home() / ".platformio" / "penv" / "bin" / "python"
+    if candidate.exists():
+        return str(candidate)
+    raise SystemExit(
+        "PlatformIO's Python runtime was not found. Open/install PlatformIO, "
+        "then run './run check'."
+    )
+
+
+def execute(command: list[str], env: dict[str, str] | None = None) -> int:
+    try:
+        return subprocess.run(
+            command, cwd=PROJECT_ROOT, check=False, env=env
+        ).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def command_build(_: argparse.Namespace) -> int:
+    sync_node_profiles()
+    return execute([platformio_executable(), "run", "-e", PLATFORMIO_ENV])
+
+
+def command_clean(_: argparse.Namespace) -> int:
+    return execute(
+        [platformio_executable(), "run", "-e", PLATFORMIO_ENV, "-t", "clean"]
+    )
+
+
+def upload_command(port: str | None) -> list[str]:
+    command = [platformio_executable(), "run", "-e", PLATFORMIO_ENV, "-t", "upload"]
+    if port:
+        command.extend(["--upload-port", port])
+    return command
+
+
+def connected_usb_serial_ports() -> list[str]:
+    result = subprocess.run(
+        [sys.executable, str(SERIAL_LOGGER), "--list"],
+        cwd=PROJECT_ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "serial scan failed"
+        raise SystemExit(f"Could not inspect connected USB serial devices: {detail}")
+    return [
+        line.split("\t", 1)[0]
+        for line in result.stdout.splitlines()
+        if line.startswith("/dev/")
+    ]
+
+
+def locate_esptool() -> Path:
+    expected = Path.home() / ".platformio" / "packages" / "tool-esptoolpy" / "esptool.py"
+    if expected.exists():
+        return expected
+    candidates = list((Path.home() / ".platformio" / "packages").glob("tool-esptool*/esptool.py"))
+    if len(candidates) == 1:
+        return candidates[0]
+    raise SystemExit("Could not locate the ESP8266 USB identity tool. Run './run check'.")
+
+
+def probe_usb_chip_id(port: str) -> str | None:
+    result = subprocess.run(
+        [
+            platformio_python_executable(),
+            str(locate_esptool()),
+            "--chip",
+            "esp8266",
+            "--port",
+            port,
+            "--after",
+            "hard_reset",
+            "chip_id",
+        ],
+        cwd=PROJECT_ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    match = re.search(r"Chip ID:\s*0x([0-9a-fA-F]+)", result.stdout)
+    return match.group(1)[-6:].upper() if match else None
+
+
+def select_flash_port(
+    requested: str | None,
+    name: str | None,
+    allow_unregistered_replacement: bool = True,
+) -> tuple[str, str | None]:
+    ports = connected_usb_serial_ports()
+    if requested:
+        if requested not in ports:
+            raise SystemExit(
+                f"USB serial device {requested} is not connected. Check the cable and "
+                "run './run devices'."
+            )
+        chip_id = probe_usb_chip_id(requested) if name else None
+        if name and not allow_unregistered_replacement:
+            expected_chip_id = load_node_registry().get(name)
+            if expected_chip_id is None:
+                raise SystemExit(f"NodeMCU name {name} is not registered.")
+            if chip_id != expected_chip_id:
+                raise SystemExit(
+                    f"USB serial device {requested} reported chip ID "
+                    f"{chip_id or 'not detected'}, not NodeMCU {name}'s expected "
+                    f"chip ID {expected_chip_id}."
+                )
+        return requested, chip_id
+    if not ports:
+        raise SystemExit(
+            "No USB serial device detected. Connect one NodeMCU with a data-capable "
+            "cable, then retry the command."
+        )
+    if name:
+        registry = load_node_registry()
+        current_chip_id = registry.get(name)
+        observed = {port: probe_usb_chip_id(port) for port in ports}
+        current_matches = [port for port, chip_id in observed.items() if chip_id == current_chip_id]
+        registered_ids = set(registry.values())
+        replacement_candidates = []
+        if allow_unregistered_replacement:
+            replacement_candidates = [
+                port for port, chip_id in observed.items()
+                if chip_id is not None and chip_id not in registered_ids
+            ]
+        candidates = current_matches + replacement_candidates
+        if len(candidates) == 1:
+            port = candidates[0]
+            if port in current_matches:
+                return port, observed[port]
+            print(
+                f"NodeMCU {name}'s current board is not connected; selecting the one "
+                f"unregistered board at {port} as its replacement."
+            )
+            return port, observed[port]
+        details = "\n".join(
+            f"  {port}: chip ID {chip_id or 'not detected'}" for port, chip_id in observed.items()
+        )
+        raise SystemExit(
+            f"Could not uniquely select the physical board for NodeMCU {name}. "
+            "Use --port to identify the replacement explicitly:\n" + details
+        )
+    if len(ports) > 1:
+        choices = "\n".join(f"  {port}" for port in ports)
+        raise SystemExit(
+            "More than one USB serial device is connected. Choose the intended board "
+            "with --port:\n" + choices
+        )
+    return ports[0], None
+
+
+def complete_node_registration(
+    name: str,
+    chip_id: str,
+    replace: bool = False,
+    project: str | None = None,
+) -> bool:
+    """Reconcile one successful flash with the fleet registry."""
+    normalized_name = name.upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9_-]*", normalized_name):
+        raise ValueError(
+            "Names must begin with a letter and use letters, numbers, _ or -."
+        )
+    entries = load_node_entries()
+    registry = {entry["name"]: entry["chip_id"] for entry in entries}
+    if chip_id in registry.values() and registry.get(normalized_name) != chip_id:
+        existing = next(node for node, existing_id in registry.items() if existing_id == chip_id)
+        raise ValueError(f"Chip ID {chip_id} is already registered as NodeMCU {existing}.")
+    existing_entry = next(
+        (entry for entry in entries if entry["name"] == normalized_name), None
+    )
+    try:
+        resolved_project = normalize_project(project)
+    except ValueError as error:
+        raise ValueError(str(error)) from error
+    assignment_changed = existing_entry is None or existing_entry["chip_id"] != chip_id
+    project_changed = (
+        existing_entry is not None
+        and resolved_project is not None
+        and existing_entry["project"] != resolved_project
+    )
+    next_flash_sequence = max(
+        (entry["last_flash_sequence"] for entry in entries), default=0
+    ) + 1
+    if existing_entry is not None:
+        if not replace:
+            raise ValueError(f"NodeMCU name {normalized_name} is already registered.")
+        if resolved_project is not None:
+            existing_entry["project"] = resolved_project
+        existing_entry["chip_id"] = chip_id
+        existing_entry["generation"] += 1
+        existing_entry["last_flash_sequence"] = next_flash_sequence
+        existing_entry["assignments"].append(
+            {"generation": existing_entry["generation"], "chip_id": chip_id}
+        )
+        if assignment_changed:
+            action = "Reassigned"
+        elif project_changed:
+            action = "Reconfigured"
+        else:
+            action = "Reflashed"
+    else:
+        entries.append(
+            {
+                "name": normalized_name,
+                "chip_id": chip_id,
+                "project": resolved_project,
+                "role": "unassigned",
+                "display_enabled": False,
+                "generation": 1,
+                "last_flash_sequence": next_flash_sequence,
+                "assignments": [{"generation": 1, "chip_id": chip_id}],
+            }
+        )
+        action = "Registered"
+    save_node_entries(entries)
+    sync_node_profiles(entries)
+    updated = load_node_registry()
+    generation = next(
+        entry["generation"] for entry in entries if entry["name"] == normalized_name
+    )
+    print(
+        f"{action} NodeMCU {normalized_name}: chip ID {chip_id}, "
+        f"flash generation {generation}"
+    )
+    print(f"OTA hostname: {node_ota_hostname(updated[normalized_name])}")
+    return assignment_changed or project_changed
+
+
+def prompt_flash_registration(
+    supplied_name: str | None, supplied_project: str | None
+) -> tuple[str, str | None]:
+    if supplied_name is not None:
+        name = supplied_name.upper()
+        if not re.fullmatch(r"[A-Z][A-Z0-9_-]*", name):
+            raise ValueError(
+                "Names must begin with a letter and use letters, numbers, _ or -."
+            )
+    else:
+        while True:
+            name = input("Node name (required): ").strip().upper()
+            if re.fullmatch(r"[A-Z][A-Z0-9_-]*", name):
+                break
+            if name:
+                print("Names must begin with a letter and use letters, numbers, _ or -.")
+            else:
+                print("A node name is required.")
+
+    existing_entry = next(
+        (entry for entry in load_node_entries() if entry["name"] == name), None
+    )
+    if supplied_project is not None:
+        project = normalize_project(supplied_project)
+    elif existing_entry is not None:
+        existing_project = existing_entry["project"]
+        default_label = existing_project or "No project"
+        entered_project = input(
+            f"Project (optional) [{default_label}; Enter keeps current]: "
+        ).strip()
+        project = normalize_project(entered_project) if entered_project else existing_project
+    else:
+        entered_project = input("Project (optional; Enter for no project): ").strip()
+        project = normalize_project(entered_project) if entered_project else None
+    return name, project
+
+
+def command_flash(args: argparse.Namespace) -> int:
+    try:
+        selected_name, selected_project = prompt_flash_registration(
+            args.name, args.project
+        )
+    except KeyboardInterrupt:
+        print("\nFlash cancelled.")
+        return 130
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    port, preflash_chip_id = select_flash_port(args.port, selected_name)
+    if preflash_chip_id is None:
+        raise SystemExit(
+            f"Could not read the hardware chip ID from {port}; refusing to assign it "
+            f"to NodeMCU {selected_name}."
+        )
+    existing_owner = next(
+        (
+            name
+            for name, chip_id in load_node_registry().items()
+            if chip_id == preflash_chip_id and name != selected_name
+        ),
+        None,
+    )
+    if existing_owner:
+        raise SystemExit(
+            f"The board on {port} is already assigned to NodeMCU {existing_owner}; "
+            f"refusing to flash it as NodeMCU {selected_name}."
+        )
+    target_project = selected_project
+    target_label = f"NodeMCU {selected_name} [{target_project or 'No project'}]"
+    preview_entries = load_node_entries()
+    preview_entry = next(
+        (entry for entry in preview_entries if entry["name"] == selected_name), None
+    )
+    if preview_entry is not None:
+        preview_entry["project"] = target_project
+    else:
+        preview_entries.append(
+            {"name": selected_name, "project": target_project, "last_flash_sequence": 0}
+        )
+    preview_colors = project_color_assignments(preview_entries)
+    print(
+        f"USB flash target: {colorize(target_label, preview_colors[target_project])} "
+        f"on {port} (chip ID {preflash_chip_id})."
+    )
+    sync_node_profiles()
+    upload_result = execute(upload_command(port))
+    if upload_result != 0:
+        return upload_result
+
+    chip_id = preflash_chip_id
+    registry = load_node_registry()
+    previous_chip_id = registry.get(selected_name)
+    if chip_id in registry.values() and previous_chip_id != chip_id:
+        existing = next(node for node, value in registry.items() if value == chip_id)
+        raise SystemExit(
+            f"Chip ID {chip_id} already belongs to NodeMCU {existing}; it cannot "
+            f"also occupy the {selected_name} slot."
+        )
+    profile_changed = complete_node_registration(
+        selected_name,
+        chip_id,
+        replace=selected_name in registry,
+        project=selected_project,
+    )
+    if profile_changed:
+        print(
+            f"NodeMCU {selected_name}'s fleet profile changed. "
+            "Rebuilding and flashing once more so its fleet role is embedded."
+        )
+        sync_node_profiles()
+        result = execute(upload_command(port))
+        if result != 0:
+            print(
+                f"The initial upload and registration succeeded, but the profile "
+                f"upload failed. Retry './run flash --name {selected_name}' to "
+                "install the registered profile.",
+                file=sys.stderr,
+            )
+        return result
+    return 0
+
+
+def command_monitor(args: argparse.Namespace) -> int:
+    port = args.port
+    if args.name:
+        name = args.name.upper()
+        port, _ = select_flash_port(
+            args.port, name, allow_unregistered_replacement=False
+        )
+    command = [
+        platformio_executable(),
+        "device",
+        "monitor",
+        "--baud",
+        str(MONITOR_BAUD),
+    ]
+    if port:
+        command.extend(["--port", port])
+    return execute(command)
+
+
+def command_devices(_: argparse.Namespace) -> int:
+    return execute([sys.executable, str(SERIAL_LOGGER), "--list"])
+
+
+def load_registry_document() -> dict:
+    try:
+        source = NODE_REGISTRY_FILE if NODE_REGISTRY_FILE.exists() else NODE_REGISTRY_TEMPLATE
+        document = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"Could not read node registry {NODE_REGISTRY_FILE}: {error}") from error
+
+    entries = document.get("nodes")
+    if not isinstance(entries, list):
+        raise SystemExit(f"Node registry {NODE_REGISTRY_FILE} must contain a 'nodes' list.")
+
+    normalized_entries: list[dict] = []
+    registry: dict[str, str] = {}
+    chip_ids: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise SystemExit(f"Invalid node entry in {NODE_REGISTRY_FILE}.")
+        name = entry.get("name")
+        chip_id = entry.get("chip_id")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_-]*", name):
+            raise SystemExit(f"Invalid node name {name!r} in {NODE_REGISTRY_FILE}.")
+        if not isinstance(chip_id, str) or not re.fullmatch(r"[0-9A-F]{6}", chip_id):
+            raise SystemExit(f"Invalid chip ID {chip_id!r} for node {name}.")
+        if name in registry or chip_id in chip_ids:
+            raise SystemExit(f"Duplicate node name or chip ID in {NODE_REGISTRY_FILE}.")
+        role = entry.get("role", "unassigned")
+        if role not in {"unassigned", "mobile", "display"}:
+            raise SystemExit(f"Invalid role {role!r} for node {name}.")
+        display_enabled = entry.get("display_enabled", role == "display")
+        if not isinstance(display_enabled, bool):
+            raise SystemExit(f"Invalid display_enabled value for node {name}.")
+        generation = entry.get("generation", 1)
+        if not isinstance(generation, int) or generation < 1:
+            raise SystemExit(f"Invalid flash generation for node {name}.")
+        project = entry.get("project")
+        if project is not None:
+            if not isinstance(project, str) or not project.strip():
+                raise SystemExit(f"Invalid project value {project!r} for node {name}.")
+            project = project.strip()
+        last_flash_sequence = entry.get("last_flash_sequence", 0)
+        if not isinstance(last_flash_sequence, int) or last_flash_sequence < 0:
+            raise SystemExit(f"Invalid last flash sequence for node {name}.")
+        assignments = entry.get(
+            "assignments", [{"generation": generation, "chip_id": chip_id}]
+        )
+        if not isinstance(assignments, list) or not assignments:
+            raise SystemExit(f"Node {name} must contain at least one assignment record.")
+        normalized_assignments: list[dict] = []
+        expected_generation = 1
+        for assignment in assignments:
+            if not isinstance(assignment, dict):
+                raise SystemExit(f"Invalid flash history for node {name}.")
+            assignment_generation = assignment.get("generation")
+            assignment_chip_id = assignment.get("chip_id")
+            if assignment_generation != expected_generation:
+                raise SystemExit(
+                    f"Flash generations for node {name} must be sequential from 1."
+                )
+            if not isinstance(assignment_chip_id, str) or not re.fullmatch(
+                r"[0-9A-F]{6}", assignment_chip_id
+            ):
+                raise SystemExit(f"Invalid assignment chip ID for node {name}.")
+            normalized_assignments.append(
+                {"generation": assignment_generation, "chip_id": assignment_chip_id}
+            )
+            expected_generation += 1
+        if normalized_assignments[-1] != {"generation": generation, "chip_id": chip_id}:
+            raise SystemExit(
+                f"Current assignment for node {name} does not match its history."
+            )
+        normalized_entries.append(
+            {
+                "name": name,
+                "chip_id": chip_id,
+                "project": project,
+                "role": role,
+                "display_enabled": display_enabled,
+                "generation": generation,
+                "last_flash_sequence": last_flash_sequence,
+                "assignments": normalized_assignments,
+            }
+        )
+        registry[name] = chip_id
+        chip_ids.add(chip_id)
+    return {"nodes": normalized_entries}
+
+
+def load_node_entries() -> list[dict]:
+    return load_registry_document()["nodes"]
+
+
+def load_node_registry() -> dict[str, str]:
+    return {entry["name"]: entry["chip_id"] for entry in load_node_entries()}
+
+
+def save_node_entries(entries: list[dict]) -> None:
+    document = load_registry_document()
+    document["nodes"] = entries
+    save_registry_document(document)
+
+
+def save_registry_document(document: dict) -> None:
+    NODE_REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    NODE_REGISTRY_FILE.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def normalize_project(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError("Project cannot be empty; use --no-project to clear it.")
+    return normalized
+
+
+def project_color_assignments(entries: list[dict]) -> dict[str | None, str]:
+    if not entries:
+        return {}
+    grouped: dict[str | None, list[dict]] = {}
+    for entry in entries:
+        grouped.setdefault(entry["project"], []).append(entry)
+
+    ranked = sorted(
+        grouped,
+        key=lambda project: (
+            -len(grouped[project]),
+            -max(entry["last_flash_sequence"] for entry in grouped[project]),
+            (project or "").casefold(),
+        ),
+    )
+    colors = {ranked[0]: DEFAULT_PROJECT_COLOR}
+    if len(ranked) == 1:
+        return colors
+
+    orange_red = int(DEFAULT_PROJECT_COLOR[1:3], 16) / 255
+    orange_green = int(DEFAULT_PROJECT_COLOR[3:5], 16) / 255
+    orange_blue = int(DEFAULT_PROJECT_COLOR[5:7], 16) / 255
+    orange_hue, _, _ = colorsys.rgb_to_hsv(orange_red, orange_green, orange_blue)
+    for index, project in enumerate(ranked[1:], start=1):
+        hue = (orange_hue + index / len(ranked)) % 1.0
+        red, green, blue = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+        colors[project] = f"#{round(red * 255):02X}{round(green * 255):02X}{round(blue * 255):02X}"
+    return colors
+
+
+def colorize(text: str, color: str) -> str:
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") is not None:
+        return text
+    red = int(color[1:3], 16)
+    green = int(color[3:5], 16)
+    blue = int(color[5:7], 16)
+    return f"\033[38;2;{red};{green};{blue}m{text}\033[0m"
+
+
+def format_node_name(
+    name: str,
+    entries: list[dict] | None = None,
+    colors: dict[str | None, str] | None = None,
+) -> str:
+    nodes = load_node_entries() if entries is None else entries
+    entry = next((candidate for candidate in nodes if candidate["name"] == name), None)
+    if entry is None:
+        return f"NodeMCU {name}"
+    project = entry["project"] or "No project"
+    label = f"NodeMCU {name} [{project}]"
+    assigned_colors = project_color_assignments(nodes) if colors is None else colors
+    return colorize(label, assigned_colors[entry["project"]])
+
+
+def entries_for_names(names: list[str], entries: list[dict] | None = None) -> list[dict]:
+    nodes = load_node_entries() if entries is None else entries
+    selected = set(names)
+    return [entry for entry in nodes if entry["name"] in selected]
+
+
+def sync_node_profiles(entries: list[dict] | None = None) -> None:
+    profiles = load_node_entries() if entries is None else entries
+    assigned_colors = project_color_assignments(profiles)
+    default_color = DEFAULT_PROJECT_COLOR
+    default_red = int(default_color[1:3], 16)
+    default_green = int(default_color[3:5], 16)
+    default_blue = int(default_color[5:7], 16)
+    role_values = {
+        "unassigned": "NodeProfile::Role::unassigned",
+        "mobile": "NodeProfile::Role::mobile",
+        "display": "NodeProfile::Role::display",
+    }
+    lines = [
+        "// Generated by ./run from the local node registry. Do not edit manually.",
+        f"constexpr uint8_t defaultProjectColorRed = {default_red};",
+        f"constexpr uint8_t defaultProjectColorGreen = {default_green};",
+        f"constexpr uint8_t defaultProjectColorBlue = {default_blue};",
+        "constexpr GeneratedProfile generatedProfiles[] = {",
+    ]
+    for entry in profiles:
+        color = assigned_colors[entry["project"]]
+        red = int(color[1:3], 16)
+        green = int(color[3:5], 16)
+        blue = int(color[5:7], 16)
+        lines.append(
+            f'    {{0x{entry["chip_id"]}, "{entry["name"]}", '
+            f'{json.dumps(entry["project"] or "")}, '
+            f'{role_values[entry["role"]]}, '
+            f'{str(entry["display_enabled"]).lower()}, '
+            f'{red}, {green}, {blue}}},'
+        )
+    if not profiles:
+        lines.append('    {0, "", "", NodeProfile::Role::unassigned, false, 0, 0, 0},')
+    lines.extend(["};", ""])
+    GENERATED_NODE_PROFILES.write_text("\n".join(lines), encoding="utf-8")
+
+
+def command_nodes_list(_: argparse.Namespace) -> int:
+    print("Registered NodeMCUs:")
+    entries = load_node_entries()
+    for entry in entries:
+        print(
+            f"  {format_node_name(entry['name'], entries)}: chip ID {entry['chip_id']}, "
+            f"role {entry['role']}, generation {entry['generation']}, "
+            f"OTA {node_ota_hostname(entry['chip_id'])}"
+        )
+    return 0
+
+
+def selected_node_entry(name: str | None, port: str | None) -> dict:
+    entries = load_node_entries()
+    if name:
+        normalized_name = name.upper()
+        entry = next((candidate for candidate in entries if candidate["name"] == normalized_name), None)
+        if entry is None:
+            raise SystemExit(f"NodeMCU name {normalized_name} is not registered.")
+        if port:
+            select_flash_port(port, normalized_name, allow_unregistered_replacement=False)
+        return entry
+    if not port:
+        raise SystemExit("Select a registered node with --name NAME or --port PORT.")
+    connected = connected_usb_serial_ports()
+    if port not in connected:
+        raise SystemExit(
+            f"USB serial device {port} is not connected. Check the cable and "
+            "run './run devices'."
+        )
+    chip_id = probe_usb_chip_id(port)
+    entry = next((candidate for candidate in entries if candidate["chip_id"] == chip_id), None)
+    if entry is None:
+        raise SystemExit(
+            f"The board on {port} has chip ID {chip_id or 'not detected'}, which is "
+            "not registered. Register it before configuring it."
+        )
+    return entry
+
+
+def command_nodes_config(args: argparse.Namespace) -> int:
+    selected = selected_node_entry(args.name, args.port)
+    entries = load_node_entries()
+    entry = next(candidate for candidate in entries if candidate["chip_id"] == selected["chip_id"])
+    changed = False
+
+    if args.rename:
+        new_name = args.rename.upper()
+        if not re.fullmatch(r"[A-Z][A-Z0-9_-]*", new_name):
+            raise SystemExit("Names must begin with a letter and use letters, numbers, _ or -.")
+        collision = next(
+            (candidate for candidate in entries if candidate["name"] == new_name and candidate is not entry),
+            None,
+        )
+        if collision:
+            raise SystemExit(
+                f"Cannot rename NodeMCU {entry['name']} to {new_name}: that name belongs "
+                f"to chip ID {collision['chip_id']}. Names are never merged or overwritten "
+                "implicitly."
+            )
+        if entry["name"] != new_name:
+            entry["name"] = new_name
+            changed = True
+
+    if args.clear_project:
+        if entry["project"] is not None:
+            entry["project"] = None
+            changed = True
+    elif args.project:
+        try:
+            new_project = normalize_project(args.project)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        if entry["project"] != new_project:
+            entry["project"] = new_project
+            changed = True
+
+    if args.role is not None and entry["role"] != args.role:
+        entry["role"] = args.role
+        entry["display_enabled"] = args.role == "display"
+        changed = True
+
+    if changed:
+        save_node_entries(entries)
+        sync_node_profiles(entries)
+        print("Node configuration saved; rebuild or flash to embed it in firmware.")
+
+    project = entry["project"] or "No project"
+    print(
+        f"{format_node_name(entry['name'], entries)}: chip ID {entry['chip_id']}, "
+        f"project {project}, role {entry['role']}, generation {entry['generation']}"
+    )
+    return 0
+
+
+def identify_connected_node(port: str | None) -> str:
+    command = [sys.executable, str(SERIAL_LOGGER), "--identify"]
+    if port:
+        command.extend(["--port", port])
+    try:
+        result = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+    except KeyboardInterrupt as error:
+        raise SystemExit("Node registration cancelled.") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "identity probe failed"
+        raise SystemExit(detail)
+    chip_id = result.stdout.strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", chip_id):
+        raise SystemExit(f"Identity probe returned an invalid chip ID: {chip_id!r}")
+    return chip_id
+
+
+def command_nodes_register(args: argparse.Namespace) -> int:
+    supplied_names = [value for value in (args.registration_name, args.name) if value]
+    if not supplied_names:
+        raise SystemExit("Provide the fleet name as NAME or with --name NAME.")
+    if len(supplied_names) == 2 and supplied_names[0].upper() != supplied_names[1].upper():
+        raise SystemExit("Positional NAME and --name must match when both are supplied.")
+    name = supplied_names[0].upper()
+    registry = load_node_registry()
+    if args.chip_id:
+        chip_id = args.chip_id.upper()
+    elif name in registry:
+        _, chip_id = select_flash_port(
+            args.port, name, allow_unregistered_replacement=False
+        )
+        if chip_id is None:
+            raise SystemExit(f"Could not identify the connected board for NodeMCU {name}.")
+    else:
+        chip_id = identify_connected_node(args.port)
+    if not re.fullmatch(r"[0-9A-F]{6}", chip_id):
+        raise SystemExit("Chip IDs must contain exactly six hexadecimal characters.")
+
+    if registry.get(name) == chip_id:
+        print(f"NodeMCU {name} is already registered with chip ID {chip_id}.")
+        return 0
+    try:
+        complete_node_registration(name, chip_id, project=args.project)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    return 0
+
+
+def command_check(_: argparse.Namespace) -> int:
+    print(f"Project: {PROJECT_ROOT}", flush=True)
+    print(f"PlatformIO environment: {PLATFORMIO_ENV}", flush=True)
+    print(f"Serial baud: {MONITOR_BAUD}", flush=True)
+    ota_ready = ota_configured()
+    print(f"OTA configuration: {'ready' if ota_ready else 'not configured'}", flush=True)
+    print(flush=True)
+
+    pio_result = execute([platformio_executable(), "--version"])
+    logger_result = execute([sys.executable, str(SERIAL_LOGGER), "--self-test"])
+    print("Connected USB serial devices:", flush=True)
+    devices_result = execute([sys.executable, str(SERIAL_LOGGER), "--list"])
+    return pio_result or logger_result or devices_result
+
+
+def command_test_list(_: argparse.Namespace) -> int:
+    print("Available tests:")
+    for name, definition in TESTS.items():
+        if name == "calibrate":
+            continue
+        print(f"  {name:<12} {definition['description']}")
+        print(f"               Default duration: {definition['minutes']:g} minute(s)")
+    print("  wifi-switch  Test Mac Wi-Fi switching and restoration; no nodes required.")
+    print("  wifi-ssid    Test the native macOS helper's current Wi-Fi detection.")
+    print("  ota-election Simulate OTA host election without hardware or network changes.")
+    print("  ota-offline  Run the OTA simulations and mocked recovery checks.")
+    print("  ota-staging  Test node-hosted network staging; no firmware uploads.")
+    return 0
+
+
+def command_test_wifi_ssid(args: argparse.Namespace) -> int:
+    command = [sys.executable, str(WIFI_HELPER_CLIENT)]
+    if args.build_only:
+        command.append("--build-only")
+    return execute(command)
+
+
+def command_test_wifi_switch(args: argparse.Namespace) -> int:
+    command = [sys.executable, str(WIFI_SWITCH_TEST), "--timeout", str(args.timeout)]
+    if args.target is not None:
+        command.extend(["--target", args.target])
+    if args.check:
+        command.append("--check")
+    # Let the child handle Ctrl+C and finish its restoration before ./run exits.
+    process = subprocess.Popen(command, cwd=PROJECT_ROOT)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return process.wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def command_test(args: argparse.Namespace) -> int:
+    definition = TESTS[args.test_name]
+    if args.test_name == "calibrate":
+        entries = load_node_entries()
+        subject = next(entry for entry in entries if entry["name"] == args.node)
+        mobiles = [entry for entry in entries if entry["role"] == "mobile"]
+        if subject["role"] != "display":
+            raise SystemExit("The calibration subject must be a display-role receiver, such as B or C.")
+        if len(mobiles) != 1:
+            raise SystemExit("The calibration walk requires exactly one registered mobile-role node.")
+    expected_chip_id = load_node_registry()[args.node]
+    minutes = definition["minutes"] if args.minutes is None else args.minutes
+    if minutes < 0:
+        raise SystemExit("Minutes cannot be negative. Use 0 to run until Ctrl-C.")
+
+    print(f"{'Recording' if args.test_name == 'calibrate' else 'Test'}: {args.test_name}")
+    print(f"Subject: NodeMCU {args.node}")
+    print(f"Expected chip ID: {expected_chip_id}")
+    print(f"Purpose: {definition['description']}")
+    print(f"Setup: {definition['setup']}")
+    print(f"Duration: {f'{minutes:g} minute(s)' if minutes else 'until Ctrl+C'}")
+    print("Firmware changes: none")
+    print(flush=True)
+
+    command = [
+        sys.executable,
+        str(SERIAL_LOGGER),
+        "--label",
+        args.test_name,
+        "--subject",
+        f"node-{args.node.lower()}",
+        "--expected-chip-id",
+        expected_chip_id,
+        "--duration",
+        str(minutes * 60),
+    ]
+    if args.port:
+        command.extend(["--port", args.port])
+    if args.all:
+        command.append("--all")
+    return execute(command)
+
+
+def add_port_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--port",
+        help="Manual serial-device override when automatic selection is ambiguous.",
+    )
+
+
+def add_test_arguments(
+    parser: argparse.ArgumentParser,
+    name: str,
+    definition: dict,
+    registered_names: tuple[str, ...],
+) -> None:
+    parser.set_defaults(handler=command_test, test_name=name)
+    parser.add_argument(
+        "--node",
+        "--name",
+        dest="node",
+        type=str.upper,
+        choices=registered_names,
+        required=True,
+        help="Fleet name of the monitored NodeMCU (--node remains as an alias).",
+    )
+    parser.add_argument(
+        "--minutes",
+        type=float,
+        help=f"Override the default duration of {definition['minutes']:g} minute(s).",
+    )
+    add_port_argument(parser)
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Retain all non-empty serial output instead of focused validation lines.",
+    )
+
+
+def build_parser() -> tuple[
+    argparse.ArgumentParser, dict[tuple[str, ...], argparse.ArgumentParser]
+]:
+    registered_names = tuple(load_node_registry())
+    ota_commands = OtaCommands(HostServices(
+        command_build=command_build, complete_node_registration=complete_node_registration,
+        entries_for_names=entries_for_names, execute=execute, format_node_name=format_node_name,
+        load_node_registry=load_node_registry,
+        platformio_executable=platformio_executable, project_color_assignments=project_color_assignments,
+        sync_node_profiles=sync_node_profiles,
+    ))
+    parser = argparse.ArgumentParser(
+        prog="./run",
+        description="Build, flash, monitor, and run named hardware tests.",
+    )
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+    help_parsers: dict[tuple[str, ...], argparse.ArgumentParser] = {}
+
+    def add_command(name: str, help_text: str) -> argparse.ArgumentParser:
+        command_parser = subparsers.add_parser(name, help=help_text, description=help_text)
+        help_parsers[(name,)] = command_parser
+        return command_parser
+
+    help_parser = add_command("help", "Show general help or help for one command.")
+    help_parser.add_argument(
+        "topics",
+        nargs="*",
+        metavar="TOPIC",
+        help="Command path to explain, such as 'test peer-comms'.",
+    )
+
+    check = add_command("check", "Check required tools, logger, and connected devices.")
+    check.set_defaults(handler=command_check)
+
+    devices = add_command("devices", "List connected USB serial devices.")
+    devices.set_defaults(handler=command_devices)
+
+    nodes = add_command("nodes", "List or register permanent project nodes.")
+    nodes_subparsers = nodes.add_subparsers(dest="nodes_command", metavar="ACTION")
+    nodes_list = nodes_subparsers.add_parser(
+        "list", help="List registered node labels, chip IDs, and OTA hostnames."
+    )
+    help_parsers[("nodes", "list")] = nodes_list
+    nodes_list.set_defaults(handler=command_nodes_list)
+    nodes_config = nodes_subparsers.add_parser(
+        "config",
+        aliases=["configure"],
+        help="View or change a node's name, project, and signal-project role.",
+        description=(
+            "Select a registered node by fleet name or USB port. With no changes, "
+            "show its configuration. Renames never overwrite an occupied name."
+        ),
+    )
+    help_parsers[("nodes", "config")] = nodes_config
+    help_parsers[("nodes", "configure")] = nodes_config
+    add_port_argument(nodes_config)
+    nodes_config.add_argument(
+        "--name",
+        type=str.upper,
+        choices=registered_names,
+        help="Current registered fleet name of the node to configure.",
+    )
+    nodes_config.add_argument(
+        "--rename",
+        help="New unique fleet name for the selected node.",
+    )
+    nodes_config.add_argument(
+        "--role",
+        choices=("mobile", "display", "unassigned"),
+        help="Signal-project role: mobile hosts the network; display joins it.",
+    )
+    project_change = nodes_config.add_mutually_exclusive_group()
+    project_change.add_argument(
+        "--project",
+        help="Set the node's optional project label.",
+    )
+    project_change.add_argument(
+        "--no-project",
+        dest="clear_project",
+        action="store_true",
+        help="Remove the selected node from its current project.",
+    )
+    nodes_config.set_defaults(handler=command_nodes_config)
+    nodes_register = nodes_subparsers.add_parser(
+        "register",
+        help="Register a newly flashed NodeMCU from its USB serial identity.",
+        description=(
+            "Register a permanent node label and chip ID. By default, identify the "
+            "connected NodeMCU over USB serial; use --chip-id when entering a known "
+            "identity manually."
+        ),
+    )
+    help_parsers[("nodes", "register")] = nodes_register
+    nodes_register.add_argument(
+        "registration_name",
+        nargs="?",
+        metavar="NAME",
+        help="Permanent fleet-slot name, such as D or ANCHOR4.",
+    )
+    nodes_register.add_argument(
+        "--name",
+        help="Alternative to positional NAME for the fleet slot being registered.",
+    )
+    nodes_register.add_argument(
+        "--chip-id", help="Known six-digit hexadecimal chip ID; skips USB probing."
+    )
+    nodes_register.add_argument(
+        "--project",
+        help="Optional project label for the newly registered node.",
+    )
+    add_port_argument(nodes_register)
+    nodes_register.set_defaults(handler=command_nodes_register)
+
+    build = add_command("build", "Compile the current NodeMCU firmware.")
+    build.set_defaults(handler=command_build)
+
+    flash = add_command(
+        "flash",
+        "Build and upload one NodeMCU, optionally assigning it to a named fleet slot.",
+    )
+    flash.description = (
+        "Build and upload one NodeMCU, then reconcile its hardware identity with "
+        "the fleet registry. Known hardware advances its slot's flash generation; "
+        "new hardware is assigned with --name or an interactive name prompt."
+    )
+    add_port_argument(flash)
+    flash.add_argument(
+        "--name",
+        help=(
+            "Fleet slot to flash or replace, such as A or DISPLAY_LEFT. The slot is "
+            "permanent; its physical board may change. If omitted, prompt until a "
+            "valid name is entered. Combine with --port when more than one current "
+            "or replacement board is connected."
+        ),
+    )
+    flash.add_argument(
+        "--project",
+        help=(
+            "Optional project label. If omitted, prompt once; an empty response "
+            "keeps an existing slot's project or leaves a new slot unassigned."
+        ),
+    )
+    flash.set_defaults(handler=command_flash)
+
+    monitor = add_command("monitor", "Open an unsaved live serial monitor.")
+    add_port_argument(monitor)
+    monitor.add_argument(
+        "--name",
+        type=str.upper,
+        choices=registered_names,
+        help="Resolve the connected serial device from its registered fleet name.",
+    )
+    monitor.set_defaults(handler=command_monitor)
+
+    ota = add_command("ota", "Configure and perform wireless firmware updates.")
+    ota_commands.register_commands(ota, help_parsers, registered_names)
+
+    calibrate = add_command("calibrate", "Record observations for calibration; it does not change the display scale.")
+    calibrate.description = (
+        "Record the host access-point RSSI, UDP sequence gaps, and button markers from one display node. "
+        "Works for a desk check or a walk; press Ctrl+C to finish. "
+        "This records data only and does not create or apply a calibration profile."
+    )
+    add_test_arguments(calibrate, "calibrate", TESTS["calibrate"], registered_names)
+
+    test = add_command("test", "Run a named, non-flashing hardware test.")
+    test_subparsers = test.add_subparsers(dest="test_command", metavar="TEST")
+    test_list = test_subparsers.add_parser("list", help="List available tests.")
+    help_parsers[("test", "list")] = test_list
+    test_list.set_defaults(handler=command_test_list)
+    ota_commands.register_tests(test_subparsers, help_parsers)
+    wifi_test = test_subparsers.add_parser(
+        "wifi-switch",
+        help="Test switching the Mac to another Wi-Fi network and back.",
+        description=("Join a specified or prompted test network, then restore the current "
+                     "network by leaving the test network and waiting for macOS to auto-join; "
+                     "verify both transitions. If restoration cannot be verified, "
+                     "you can retry with the original network's password. Requires a second available "
+                     "network and interrupts the Mac's current Wi-Fi connection."),
+    )
+    help_parsers[("test", "wifi-switch")] = wifi_test
+    wifi_test.add_argument("--target", help="Test network name; prompted for if omitted.")
+    wifi_test.add_argument("--timeout", type=float, default=20,
+                           help="Seconds allowed for each connection; default 20.")
+    wifi_test.add_argument("--check", action="store_true",
+                           help="Only inspect current Wi-Fi; do not switch networks.")
+    wifi_test.set_defaults(handler=command_test_wifi_switch)
+    ssid_test = test_subparsers.add_parser(
+        "wifi-ssid", help="Test the native macOS helper's current Wi-Fi detection.",
+        description=("Build and launch the native helper to read the current Wi-Fi "
+                     "network name. macOS may request Location access. No network "
+                     "settings are changed."),
+    )
+    help_parsers[("test", "wifi-ssid")] = ssid_test
+    ssid_test.add_argument("--build-only", action="store_true",
+                           help="Build the helper without launching it or requesting permission.")
+    ssid_test.set_defaults(handler=command_test_wifi_ssid)
+    for name, definition in TESTS.items():
+        if name == "calibrate":
+            continue
+        test_parser = test_subparsers.add_parser(
+            name,
+            help=definition["description"],
+            description=f"{definition['description']}\n\nSetup: {definition['setup']}",
+            epilog=f"Example: {definition['example']}",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        help_parsers[("test", name)] = test_parser
+        add_test_arguments(test_parser, name, definition, registered_names)
+
+    clean = add_command("clean", "Remove PlatformIO build output.")
+    clean.set_defaults(handler=command_clean)
+
+    for path, command_parser in help_parsers.items():
+        option_strings = {
+            option
+            for action in command_parser._actions
+            for option in action.option_strings
+        }
+        if "--port" in option_strings and "--name" not in option_strings:
+            raise RuntimeError(
+                f"Device-specific command {' '.join(path)} exposes --port without --name."
+            )
+
+    return parser, help_parsers
+
+
+def main() -> int:
+    parser, help_parsers = build_parser()
+    args = parser.parse_args()
+
+    if args.command is None:
+        parser.print_help()
+        return 0
+
+    if args.command == "help":
+        if not args.topics:
+            parser.print_help()
+            return 0
+        topic_path = tuple(args.topics)
+        selected = help_parsers.get(topic_path)
+        if selected is None:
+            requested = " ".join(args.topics)
+            choices = ", ".join(" ".join(path) for path in sorted(help_parsers))
+            print(
+                f"Unknown help topic '{requested}'. Available topics: {choices}",
+                file=sys.stderr,
+            )
+            return 2
+        selected.print_help()
+        return 0
+
+    if not hasattr(args, "handler"):
+        selected = help_parsers.get((args.command,))
+        if selected is not None:
+            selected.print_help()
+            return 0
+        parser.print_help()
+        return 0
+
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
